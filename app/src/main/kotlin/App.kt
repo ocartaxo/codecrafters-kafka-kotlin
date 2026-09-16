@@ -31,7 +31,7 @@ fun main(args: Array<String>) {
      }
     serverSocket.use { server ->
       server.accept().use { client ->
-      val input = DataInputStream(client.getInputStream()).buffered()
+      val input = DataInputStream(client.getInputStream().buffered())
       val requestSize = input.readInt()
       require(requestSize in 8..MAX_REQUEST_SIZE) { "invalid message_size: $requestSize" }
 
