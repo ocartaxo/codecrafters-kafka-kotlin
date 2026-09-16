@@ -1,15 +1,37 @@
+import java.io.DataInputStream
+import java.net.InetSocketAddress
 import java.net.ServerSocket
+import java.net.Socket
+import java.nio.ByteBuffer
+
+fun ByteBuffer.putResponseHeaderV0(correlationId: Int): ByteBuffer =
+ putInt(correlationId)
+
 
 fun main(args: Array<String>) {
     // You can use print statements as follows for debugging, they'll be visible when running tests.
     System.err.println("Logs from your program will appear here!")
 
-     var serverSocket = ServerSocket(9092)
+     val serverSocket = ServerSocket().apply {
+      reuseAddress = true
+      bind(InetSocketAddress(9092))
+     }
+    serverSocket.use { server ->
+     val client = server.accept()
+     client.use { client ->
+      val input = DataInputStream(client.getInputStream())
+      val requestSize = input.readInt()
+      input.skipNBytes(requestSize.toLong())
 
-     // Since the tester restarts your program quite often, setting SO_REUSEADDR
-     // ensures that we don't run into 'Address already in use' errors
-     serverSocket.reuseAddress = true
+      val response = ByteBuffer.allocate(8)
+       .putInt(0)
+       .putResponseHeaderV0(7)
+       .array()
 
-     serverSocket.accept() // Wait for connection from client.
-     println("accepted new connection")
+      client.getOutputStream().apply {
+       write(response)
+       flush()
+      }
+     }
+    }
 }

@@ -16,7 +16,7 @@ plugins {
 }
 
 repositories {
-    // Use Maven Central for resolving dependencies.
+    // Use Maven Central for resolving dependencies.q
     mavenCentral()
 }
 
