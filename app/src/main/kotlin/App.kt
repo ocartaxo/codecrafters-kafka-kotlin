@@ -4,6 +4,7 @@ import java.net.ServerSocket
 import java.nio.ByteBuffer
 
 const val MAX_REQUEST_SIZE = 100 * 1024 * 1024
+const val UNSUPPORTED_VERSION: Short = 35
 
 data class RequestHeader(
   val apiKey: Short,
@@ -41,14 +42,18 @@ fun main(args: Array<String>) {
 
       System.err.println("request: $header")
 
-      val response = ByteBuffer.allocate(8)
-       .putInt(0)
-       .putResponseHeaderV0(header.correlationId)
-       .array()
+      val errorCode: Short =
+          if (header.apiVersion.toInt() in 0..4) 0 else UNSUPPORTED_VERSION
+
+      val buffer = ByteBuffer.allocate(256)
+      buffer.putInt(0)                                  // reserva o message_size
+      buffer.putResponseHeaderV0(header.correlationId)  // header v0
+      buffer.putShort(errorCode)                        // body
+      buffer.putInt(0, buffer.position() - 4)           // backfill do tamanho real
 
       client.getOutputStream().apply {
-       write(response)
-       flush()
+          write(buffer.array(), 0, buffer.position())
+          flush()
       }
      }
     }
