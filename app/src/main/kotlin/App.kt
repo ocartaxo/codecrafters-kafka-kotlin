@@ -1,10 +1,12 @@
 import java.io.DataInputStream
+import java.io.EOFException
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.nio.ByteBuffer
 
-const val MAX_REQUEST_SIZE = 100 * 1024 * 1024
+const val MAX_REQUEST_SIZE = 64 * 1024
 const val UNSUPPORTED_VERSION: Short = 35
+
 
 data class RequestHeader(
     val apiKey: Short,
@@ -52,6 +54,23 @@ fun ByteBuffer.putApiVersionRange(range: ApiVersionRange): ByteBuffer = apply {
     putEmptyTagBuffer()
 }
 
+fun ByteBuffer.putApiVersionsResponse(header: RequestHeader): ByteBuffer = apply {
+    val errorCode: Short =
+        if (header.apiVersion.toInt() in 0..4) 0 else UNSUPPORTED_VERSION
+
+    putInt(0)                                   // reserva o message_size
+    putResponseHeaderV0(header.correlationId)
+
+    putShort(errorCode)
+    putCompactArrayLength(SUPPORTED_APIS.size)
+    SUPPORTED_APIS.forEach { putApiVersionRange(it) }
+    putInt(0)                                   // throttle_time_ms
+    putEmptyTagBuffer()
+
+    putInt(0, position() - 4)                   // message_size real
+}
+
+
 fun main() {
     System.err.println("Logs from your program will appear here!")
 
@@ -61,34 +80,30 @@ fun main() {
     }.use { server ->
         server.accept().use { client ->
             val input = DataInputStream(client.getInputStream().buffered())
+            val output = client.getOutputStream()
 
-            val requestSize = input.readInt()
-            require(requestSize in 8..MAX_REQUEST_SIZE) { "invalid message_size: $requestSize" }
+            // Buffers alocados uma vez e reutilizados a cada request
+            val requestBytes = ByteArray(MAX_REQUEST_SIZE)
+            val response = ByteBuffer.allocate(1024)
 
-            val payload = ByteArray(requestSize)
-            input.readFully(payload)
+            while (true) {
+                val requestSize = try {
+                    input.readInt()
+                } catch (e: EOFException) {
+                    System.err.println("client closed the connection")
+                    break
+                }
+                require(requestSize in 8..MAX_REQUEST_SIZE) { "invalid message_size: $requestSize" }
 
-            val header = ByteBuffer.wrap(payload).getRequestHeader()
-            System.err.println("request: $header")
+                input.readFully(requestBytes, 0, requestSize)
+                val header = ByteBuffer.wrap(requestBytes, 0, requestSize).getRequestHeader()
+                System.err.println("request: $header")
 
-            val errorCode: Short =
-                if (header.apiVersion.toInt() in 0..4) 0 else UNSUPPORTED_VERSION
+                response.clear()
+                response.putApiVersionsResponse(header)
 
-            val buffer = ByteBuffer.allocate(256)
-            buffer.putInt(0)
-            buffer.putResponseHeaderV0(header.correlationId)
-
-            buffer.putShort(errorCode)
-            buffer.putCompactArrayLength(SUPPORTED_APIS.size)
-            SUPPORTED_APIS.forEach { buffer.putApiVersionRange(it) }
-            buffer.putInt(0)                        // throttle_time_ms
-            buffer.putEmptyTagBuffer()
-
-            buffer.putInt(0, buffer.position() - 4)
-
-            client.getOutputStream().apply {
-                write(buffer.array(), 0, buffer.position())
-                flush()
+                output.write(response.array(), 0, response.position())
+                output.flush()
             }
         }
     }
