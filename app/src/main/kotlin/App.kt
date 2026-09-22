@@ -1,3 +1,75 @@
+import java.io.DataInputStream
+import java.io.EOFException
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.nio.ByteBuffer
+
+const val MAX_REQUEST_SIZE = 64 * 1024
+const val UNSUPPORTED_VERSION: Short = 35
+
+data class RequestHeader(
+    val apiKey: Short,
+    val apiVersion: Short,
+    val correlationId: Int,
+)
+
+data class ApiVersionRange(
+    val apiKey: Short,
+    val minVersion: Short,
+    val maxVersion: Short,
+)
+
+val SUPPORTED_APIS = listOf(
+    ApiVersionRange(apiKey = 18, minVersion = 0, maxVersion = 4),  // ApiVersions
+)
+
+fun ByteBuffer.getRequestHeader(): RequestHeader =
+    RequestHeader(
+        apiKey = getShort(),
+        apiVersion = getShort(),
+        correlationId = getInt(),
+    )
+
+fun ByteBuffer.putResponseHeaderV0(correlationId: Int): ByteBuffer =
+    putInt(correlationId)
+
+fun ByteBuffer.putUnsignedVarint(value: Int): ByteBuffer {
+    var v = value
+    while (v and 0x7F.inv() != 0) {
+        put(((v and 0x7F) or 0x80).toByte())
+        v = v ushr 7
+    }
+    return put(v.toByte())
+}
+
+fun ByteBuffer.putCompactArrayLength(size: Int): ByteBuffer = putUnsignedVarint(size + 1)
+
+fun ByteBuffer.putEmptyTagBuffer(): ByteBuffer = putUnsignedVarint(0)
+
+fun ByteBuffer.putApiVersionRange(range: ApiVersionRange): ByteBuffer = apply {
+    putShort(range.apiKey)
+    putShort(range.minVersion)
+    putShort(range.maxVersion)
+    putEmptyTagBuffer()
+}
+
+fun ByteBuffer.putApiVersionsResponse(header: RequestHeader): ByteBuffer = apply {
+    val errorCode: Short =
+        if (header.apiVersion.toInt() in 0..4) 0 else UNSUPPORTED_VERSION
+
+    putInt(0)                                   // reserva o message_size
+    putResponseHeaderV0(header.correlationId)
+
+    putShort(errorCode)
+    putCompactArrayLength(SUPPORTED_APIS.size)
+    SUPPORTED_APIS.forEach { putApiVersionRange(it) }
+    putInt(0)                                   // throttle_time_ms
+    putEmptyTagBuffer()
+
+    putInt(0, position() - 4)                   // message_size real
+}
+
+
 fun handleClient(client: Socket) = client.use {
     val peer = client.remoteSocketAddress
     val input = DataInputStream(client.getInputStream().buffered())
@@ -32,4 +104,19 @@ fun handleClient(client: Socket) = client.use {
     } catch (e: IllegalArgumentException) {
         System.err.println("[$peer] protocol error: ${e.message}")
     }
+}
+
+fun main() {
+    System.err.println("Logs from your program will appear here!")
+
+    ServerSocket().apply {
+        reuseAddress = true
+        bind(InetSocketAddress(9092))
+    }.use { server ->
+        while (true) {
+            val client = server.accept()
+            Thread.ofVirtual().start { handleClient(client) }
+        }
+    }
+}
 }
