@@ -7,7 +7,6 @@ import java.nio.ByteBuffer
 const val MAX_REQUEST_SIZE = 64 * 1024
 const val UNSUPPORTED_VERSION: Short = 35
 
-
 data class RequestHeader(
     val apiKey: Short,
     val apiVersion: Short,
@@ -69,7 +68,6 @@ fun ByteBuffer.putApiVersionsResponse(header: RequestHeader): ByteBuffer = apply
 
     putInt(0, position() - 4)                   // message_size real
 }
-
 
 fun main() {
     System.err.println("Logs from your program will appear here!")
