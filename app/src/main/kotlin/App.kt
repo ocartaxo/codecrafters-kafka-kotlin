@@ -1,10 +1,12 @@
 import java.io.DataInputStream
 import java.io.EOFException
+import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.ServerSocket
-import java.nio.ByteBuffer
-import java.io.IOException
 import java.net.Socket
+import java.nio.ByteBuffer
+
+const val MAX_REQUEST_SIZE = 64 * 1024
 const val UNSUPPORTED_VERSION: Short = 35
 
 data class RequestHeader(
@@ -13,7 +15,30 @@ data class RequestHeader(
     val correlationId: Int,
 )
 
-data class ApiVersionRange(or 0x80).toByte())
+data class ApiVersionRange(
+    val apiKey: Short,
+    val minVersion: Short,
+    val maxVersion: Short,
+)
+
+val SUPPORTED_APIS = listOf(
+    ApiVersionRange(apiKey = 18, minVersion = 0, maxVersion = 4),  // ApiVersions
+)
+
+fun ByteBuffer.getRequestHeader(): RequestHeader =
+    RequestHeader(
+        apiKey = getShort(),
+        apiVersion = getShort(),
+        correlationId = getInt(),
+    )
+
+fun ByteBuffer.putResponseHeaderV0(correlationId: Int): ByteBuffer =
+    putInt(correlationId)
+
+fun ByteBuffer.putUnsignedVarint(value: Int): ByteBuffer {
+    var v = value
+    while (v and 0x7F.inv() != 0) {
+        put(((v and 0x7F) or 0x80).toByte())
         v = v ushr 7
     }
     return put(v.toByte())
@@ -45,7 +70,6 @@ fun ByteBuffer.putApiVersionsResponse(header: RequestHeader): ByteBuffer = apply
 
     putInt(0, position() - 4)                   // message_size real
 }
-
 
 fun handleClient(client: Socket) = client.use {
     val peer = client.remoteSocketAddress
@@ -95,5 +119,4 @@ fun main() {
             Thread.ofVirtual().start { handleClient(client) }
         }
     }
-}
 }
