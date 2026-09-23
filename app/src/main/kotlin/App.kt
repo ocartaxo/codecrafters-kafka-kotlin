@@ -9,6 +9,11 @@ import java.nio.ByteBuffer
 const val MAX_REQUEST_SIZE = 64 * 1024
 const val UNSUPPORTED_VERSION: Short = 35
 
+object ApiKeys {
+    const val API_VERSIONS: Short = 18
+    const val DESCRIBE_TOPIC_PARTITIONS: Short = 75
+}
+
 data class RequestHeader(
     val apiKey: Short,
     val apiVersion: Short,
@@ -22,8 +27,12 @@ data class ApiVersionRange(
 )
 
 val SUPPORTED_APIS = listOf(
-    ApiVersionRange(apiKey = 18, minVersion = 0, maxVersion = 4),  // ApiVersions
+    ApiVersionRange(apiKey = ApiKeys.API_VERSIONS, minVersion = 0, maxVersion = 4),
+    ApiVersionRange(apiKey = ApiKeys.DESCRIBE_TOPIC_PARTITIONS, minVersion = 0, maxVersion = 0),
 )
+
+fun isSupported(apiKey: Short, apiVersion: Short): Boolean =
+    SUPPORTED_APIS.any { it.apiKey == apiKey && apiVersion in it.minVersion..it.maxVersion }
 
 fun ByteBuffer.getRequestHeader(): RequestHeader =
     RequestHeader(
@@ -57,7 +66,7 @@ fun ByteBuffer.putApiVersionRange(range: ApiVersionRange): ByteBuffer = apply {
 
 fun ByteBuffer.putApiVersionsResponse(header: RequestHeader): ByteBuffer = apply {
     val errorCode: Short =
-        if (header.apiVersion.toInt() in 0..4) 0 else UNSUPPORTED_VERSION
+        if (isSupported(header.apiKey, header.apiVersion)) 0 else UNSUPPORTED_VERSION
 
     putInt(0)                                   // reserva o message_size
     putResponseHeaderV0(header.correlationId)
