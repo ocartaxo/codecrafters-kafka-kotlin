@@ -5,12 +5,13 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.nio.ByteBuffer
+import java.util.UUID
 
 const val MAX_REQUEST_SIZE = 64 * 1024
 const val UNSUPPORTED_VERSION: Short = 35
 const val UNKNOWN_TOPIC_OR_PARTITION: Short = 3
 
-val NULL_TOPIC_ID = ByteArray(16)   // UUID 00000000-0000-0000-0000-000000000000
+val NULL_TOPIC_ID: UUID = UUID(0L, 0L)
 
 object ApiKeys {
     const val API_VERSIONS: Short = 18
@@ -143,21 +144,47 @@ fun ByteBuffer.putApiVersionsResponse(header: RequestHeader): ByteBuffer = apply
     putInt(0, position() - 4)
 }
 
+fun ByteBuffer.putUuid(value: UUID): ByteBuffer = apply {
+    putLong(value.mostSignificantBits)
+    putLong(value.leastSignificantBits)
+}
+
+fun ByteBuffer.putCompactInt32Array(values: List<Int>): ByteBuffer = apply {
+    putCompactArrayLength(values.size)
+    values.forEach { putInt(it) }
+}
+
+fun ByteBuffer.putPartitionMetadata(p: PartitionMetadata): ByteBuffer = apply {
+    putShort(0)                        // error_code
+    putInt(p.partitionIndex)
+    putInt(p.leaderId)
+    putInt(p.leaderEpoch)
+    putCompactInt32Array(p.replicaNodes)
+    putCompactInt32Array(p.isrNodes)
+    putCompactArrayLength(0)           // eligible_leader_replicas
+    putCompactArrayLength(0)           // last_known_elr
+    putCompactArrayLength(0)           // offline_replicas
+    putEmptyTagBuffer()
+}
+
 fun ByteBuffer.putDescribeTopicPartitionsResponse(
     header: RequestHeader,
-    topics: List<String>,
+    requested: List<String>,
+    catalog: Map<String, TopicMetadata>,
 ): ByteBuffer = apply {
-    putInt(0)                                   // reserva o message_size
-    putResponseHeaderV1(header.correlationId)   // header v1: com TAG_BUFFER
+    putInt(0)
+    putResponseHeaderV1(header.correlationId)
 
     putInt(0)                                   // throttle_time_ms
-    putCompactArrayLength(topics.size)
-    topics.forEach { name ->
-        putShort(UNKNOWN_TOPIC_OR_PARTITION)
-        putCompactString(name)
-        put(NULL_TOPIC_ID)                      // topic_id: 16 bytes zerados
+    putCompactArrayLength(requested.size)
+    requested.forEach { name ->
+        val topic = catalog[name]
+        putShort(if (topic == null) UNKNOWN_TOPIC_OR_PARTITION else 0)
+        putCompactString(name)                  // sempre o nome do request
+        putUuid(topic?.topicId ?: NULL_TOPIC_ID)
         put(0)                                  // is_internal = false
-        putCompactArrayLength(0)                // partitions vazio → 0x01
+        putCompactArrayLength(topic?.partitions?.size ?: 0)
+        topic?.partitions?.forEach { putPartitionMetadata(it) }
         putInt(0)                               // topic_authorized_operations
         putEmptyTagBuffer()
     }
@@ -167,8 +194,7 @@ fun ByteBuffer.putDescribeTopicPartitionsResponse(
     putInt(0, position() - 4)
 }
 
-
-fun handleClient(client: Socket) = client.use {
+fun handleClient(client: Socket, catalog: Map<String, TopicMetadata>) = client.use {
     val peer = client.remoteSocketAddress
     val input = DataInputStream(client.getInputStream().buffered())
     val output = client.getOutputStream()
@@ -197,6 +223,7 @@ fun handleClient(client: Socket) = client.use {
                     response.putDescribeTopicPartitionsResponse(
                         header,
                         request.getDescribeTopicPartitions(),
+                        catalog
                     )
                 else ->
                     response.putApiVersionsResponse(header)
@@ -216,13 +243,16 @@ fun handleClient(client: Socket) = client.use {
 fun main() {
     System.err.println("Logs from your program will appear here!")
 
+    val catalog = loadClusterMetadata()
+    System.err.println("loaded ${catalog.size} topics: ${catalog.keys}")
+
     ServerSocket().apply {
         reuseAddress = true
         bind(InetSocketAddress(9092))
     }.use { server ->
         while (true) {
             val client = server.accept()
-            Thread.ofVirtual().start { handleClient(client) }
+            Thread.ofVirtual().start { handleClient(client, catalog) }
         }
     }
 }
