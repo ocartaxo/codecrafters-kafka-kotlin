@@ -167,6 +167,7 @@ fun ByteBuffer.putDescribeTopicPartitionsResponse(
     putInt(0, position() - 4)
 }
 
+
 fun handleClient(client: Socket) = client.use {
     val peer = client.remoteSocketAddress
     val input = DataInputStream(client.getInputStream().buffered())
