@@ -13,11 +13,6 @@ const val UNKNOWN_TOPIC_OR_PARTITION: Short = 3
 
 val NULL_TOPIC_ID: UUID = UUID(0L, 0L)
 
-object ApiKeys {
-    const val API_VERSIONS: Short = 18
-    const val DESCRIBE_TOPIC_PARTITIONS: Short = 75
-}
-
 data class RequestHeader(
     val apiKey: Short,
     val apiVersion: Short,
@@ -32,10 +27,10 @@ data class ApiVersionRange(
 )
 
 val SUPPORTED_APIS = listOf(
+    ApiVersionRange(apiKey = ApiKeys.FETCH, minVersion = 0, maxVersion = 16),
     ApiVersionRange(apiKey = ApiKeys.API_VERSIONS, minVersion = 0, maxVersion = 4),
     ApiVersionRange(apiKey = ApiKeys.DESCRIBE_TOPIC_PARTITIONS, minVersion = 0, maxVersion = 0),
 )
-
 fun isSupported(apiKey: Short, apiVersion: Short): Boolean =
     SUPPORTED_APIS.any { it.apiKey == apiKey && apiVersion in it.minVersion..it.maxVersion }
 
@@ -219,14 +214,17 @@ fun handleClient(client: Socket, catalog: Map<String, TopicMetadata>) = client.u
 
             response.clear()
             when (header.apiKey) {
+                ApiKeys.API_VERSIONS -> response.putApiVersionsResponse(header)
                 ApiKeys.DESCRIBE_TOPIC_PARTITIONS ->
                     response.putDescribeTopicPartitionsResponse(
                         header,
                         request.getDescribeTopicPartitions(),
                         catalog
                     )
-                else ->
+                else -> {
+                    System.err.println("[$peer] unhandled api_key: ${header.apiKey}")
                     response.putApiVersionsResponse(header)
+                }
             }
 
             output.write(response.array(), 0, response.position())
