@@ -207,6 +207,51 @@ fun ByteBuffer.putDescribeTopicPartitionsResponse(
     putInt(0, position() - 4)
 }
 
+const val UNKNOWN_TOPIC_ID: Short = 100
+
+fun ByteBuffer.putFetchResponse(header: RequestHeader, topicIds: List<UUID>): ByteBuffer = apply {
+    putInt(0)                                   // reserva o message_size
+    putResponseHeaderV1(header.correlationId)
+
+    putInt(0)                                   // throttle_time_ms
+    putShort(0)                                 // error_code (nível superior)
+    putInt(0)                                   // session_id
+    putCompactArrayLength(topicIds.size)
+    topicIds.forEach { topicId ->
+        putUuid(topicId)
+        putCompactArrayLength(1)                // uma entrada de partição
+        putInt(0)                               // partition_index
+        putShort(UNKNOWN_TOPIC_ID)              // error_code = 100
+        putLong(-1L)                            // high_watermark
+        putLong(-1L)                            // last_stable_offset
+        putLong(-1L)                            // log_start_offset
+        putCompactArrayLength(0)                // aborted_transactions
+        putInt(0)                               // preferred_read_replica
+        putUnsignedVarint(0)                    // records = null
+        putEmptyTagBuffer()                     // tag buffer da partição
+        putEmptyTagBuffer()                     // tag buffer do tópico
+    }
+    putEmptyTagBuffer()                         // tag buffer do body
+
+    putInt(0, position() - 4)
+}
+
+fun ByteBuffer.getFetchTopicIds(): List<UUID> {
+    position(position() + 21)        // max_wait_ms .. session_epoch
+    val count = getUnsignedVarint() - 1
+    if (count <= 0) return emptyList()
+    return List(count) {
+        val topicId = getUuid()
+        val partitionCount = getUnsignedVarint() - 1
+        repeat(maxOf(partitionCount, 0)) {
+            position(position() + 28) // partition .. partition_max_bytes
+            skipTagBuffer()
+        }
+        skipTagBuffer()
+        topicId
+    }
+}
+
 fun handleClient(client: Socket, catalog: Map<String, TopicMetadata>) = client.use {
     val peer = client.remoteSocketAddress
     val input = DataInputStream(client.getInputStream().buffered())
@@ -234,6 +279,7 @@ fun handleClient(client: Socket, catalog: Map<String, TopicMetadata>) = client.u
             when (header.apiKey) {
                 ApiKeys.API_VERSIONS -> response.putApiVersionsResponse(header)
                 ApiKeys.FETCH -> response.putFetchResponse(header)
+                ApiKeys.FETCH -> response.putFetchResponse(header, request.getFetchTopicIds())
                 ApiKeys.DESCRIBE_TOPIC_PARTITIONS ->
                     response.putDescribeTopicPartitionsResponse(
                         header,
@@ -255,7 +301,6 @@ fun handleClient(client: Socket, catalog: Map<String, TopicMetadata>) = client.u
         System.err.println("[$peer] protocol error: ${e.message}")
     }
 }
-
 
 fun main() {
     System.err.println("Logs from your program will appear here!")
