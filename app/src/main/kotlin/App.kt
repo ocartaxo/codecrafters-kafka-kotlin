@@ -89,6 +89,22 @@ fun ByteBuffer.getDescribeTopicPartitions(): List<String> {
     // response_partition_limit e cursor não são necessários nesta etapa
 }
 
+fun ByteBuffer.putFetchResponse(header: RequestHeader): ByteBuffer = apply {
+    val errorCode: Short =
+        if (isSupported(header.apiKey, header.apiVersion)) 0 else UNSUPPORTED_VERSION
+
+    putInt(0)                                   // reserva o message_size
+    putResponseHeaderV1(header.correlationId)   // Fetch v16 é flexível: header v1
+
+    putInt(0)                                   // throttle_time_ms
+    putShort(errorCode)                         // error_code (nível superior)
+    putInt(0)                                   // session_id
+    putCompactArrayLength(0)                    // responses: vazio → 0x01
+    putEmptyTagBuffer()
+
+    putInt(0, position() - 4)
+}
+
 fun ByteBuffer.putUnsignedVarint(value: Int): ByteBuffer {
     var v = value
     while (v and 0x7F.inv() != 0) {
@@ -217,11 +233,12 @@ fun handleClient(client: Socket, catalog: Map<String, TopicMetadata>) = client.u
             response.clear()
             when (header.apiKey) {
                 ApiKeys.API_VERSIONS -> response.putApiVersionsResponse(header)
+                ApiKeys.FETCH -> response.putFetchResponse(header)
                 ApiKeys.DESCRIBE_TOPIC_PARTITIONS ->
                     response.putDescribeTopicPartitionsResponse(
                         header,
                         request.getDescribeTopicPartitions(),
-                        catalog
+                        catalog,
                     )
                 else -> {
                     System.err.println("[$peer] unhandled api_key: ${header.apiKey}")
