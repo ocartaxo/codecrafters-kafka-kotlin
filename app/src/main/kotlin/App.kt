@@ -237,14 +237,26 @@ fun ByteBuffer.putFetchResponse(header: RequestHeader, topicIds: List<UUID>): By
 }
 
 fun ByteBuffer.getFetchTopicIds(): List<UUID> {
-    position(position() + 21)        // max_wait_ms .. session_epoch
+    getInt()                             // max_wait_ms
+    getInt()                             // min_bytes
+    getInt()                             // max_bytes
+    get()                                // isolation_level
+    getInt()                             // session_id
+    getInt()                             // session_epoch
+
     val count = getUnsignedVarint() - 1
     if (count <= 0) return emptyList()
+
     return List(count) {
         val topicId = getUuid()
         val partitionCount = getUnsignedVarint() - 1
         repeat(maxOf(partitionCount, 0)) {
-            position(position() + 28) // partition .. partition_max_bytes
+            getInt()                     // partition
+            getInt()                     // current_leader_epoch
+            getLong()                    // fetch_offset
+            getInt()                     // last_fetched_epoch
+            getLong()                    // log_start_offset
+            getInt()                     // partition_max_bytes
             skipTagBuffer()
         }
         skipTagBuffer()
@@ -296,8 +308,8 @@ fun handleClient(client: Socket, catalog: Map<String, TopicMetadata>) = client.u
         }
     } catch (e: IOException) {
         System.err.println("[$peer] I/O error: ${e.message}")
-    } catch (e: IllegalArgumentException) {
-        System.err.println("[$peer] protocol error: ${e.message}")
+    } catch (e: RuntimeException) {
+        System.err.println("[$peer] protocol error: $e")
     }
 }
 
