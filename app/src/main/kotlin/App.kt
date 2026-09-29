@@ -278,7 +278,6 @@ fun handleClient(client: Socket, catalog: Map<String, TopicMetadata>) = client.u
             response.clear()
             when (header.apiKey) {
                 ApiKeys.API_VERSIONS -> response.putApiVersionsResponse(header)
-                ApiKeys.FETCH -> response.putFetchResponse(header)
                 ApiKeys.FETCH -> response.putFetchResponse(header, request.getFetchTopicIds())
                 ApiKeys.DESCRIBE_TOPIC_PARTITIONS ->
                     response.putDescribeTopicPartitionsResponse(
