@@ -167,23 +167,25 @@ fun ByteBuffer.putDescribeTopicPartitionsResponse(
     requested: List<String>,
     catalog: Map<String, TopicMetadata>,
 ): ByteBuffer = apply {
+    val topicsInOrder = requested.sorted()      // ordem lexicográfica por nome
+
     putInt(0)
     putResponseHeaderV1(header.correlationId)
 
     putInt(0)                                   // throttle_time_ms
-    putCompactArrayLength(requested.size)
-    requested.forEach { name ->
+    putCompactArrayLength(topicsInOrder.size)
+    topicsInOrder.forEach { name ->
         val topic = catalog[name]
         putShort(if (topic == null) UNKNOWN_TOPIC_OR_PARTITION else 0)
-        putCompactString(name)                  // sempre o nome do request
+        putCompactString(name)
         putUuid(topic?.topicId ?: NULL_TOPIC_ID)
-        put(0)                                  // is_internal = false
+        put(0)
         putCompactArrayLength(topic?.partitions?.size ?: 0)
         topic?.partitions?.forEach { putPartitionMetadata(it) }
-        putInt(0)                               // topic_authorized_operations
+        putInt(0)
         putEmptyTagBuffer()
     }
-    put(0xFF.toByte())                          // next_cursor = null
+    put(0xFF.toByte())
     putEmptyTagBuffer()
 
     putInt(0, position() - 4)
