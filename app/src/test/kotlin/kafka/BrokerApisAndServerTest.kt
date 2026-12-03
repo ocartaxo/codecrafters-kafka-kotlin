@@ -11,6 +11,7 @@ import kafka.protocol.KafkaWriter
 import kafka.storage.PartitionLogStore
 import org.junit.jupiter.api.Assertions.assertArrayEquals
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -18,6 +19,7 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.io.DataInputStream
 import java.net.Socket
+import java.nio.file.Files
 import java.nio.file.Path
 import java.util.UUID
 import java.util.concurrent.Callable
@@ -450,6 +452,7 @@ class BrokerApisAndServerTest {
             expectedLogAppendTimeMs = -1L,
             expectedLogStartOffset = -1L,
         )
+        assertFalse(Files.exists(tempDir.resolve("known-topic-99")), "Invalid partition must not create directories on disk")
 
         // Case 2: invalid topic, partition 0 (with non-null transactionalId to test full ProduceRequest parsing)
         val invalidTopicReq = TestLogFixtures.buildProduceV11Payload(
@@ -467,6 +470,7 @@ class BrokerApisAndServerTest {
             expectedLogAppendTimeMs = -1L,
             expectedLogStartOffset = -1L,
         )
+        assertFalse(Files.exists(tempDir.resolve("missing-topic-0")), "Invalid topic must not create directories on disk")
     }
 
     @Test
@@ -500,7 +504,6 @@ class BrokerApisAndServerTest {
             expectedLogStartOffset = 0L,
         )
 
-        // Partition 1 does not exist in valid-topic (only 0 and 2 exist) -> must still return UNKNOWN_TOPIC_OR_PARTITION (3)
         val missingMiddlePartitionReq = TestLogFixtures.buildProduceV11Payload(
             correlationId = 651,
             topics = listOf("valid-topic" to listOf(1 to sampleBatch)),
@@ -518,11 +521,84 @@ class BrokerApisAndServerTest {
     }
 
     @Test
+    fun `Task 7 - Produce v11 persists single record to disk and round-trips via Fetch v16`(@TempDir tempDir: Path) {
+        val topicId = UUID.fromString("77777777-6666-5555-4444-333333333333")
+        TestLogFixtures.writeClusterMetadataLog(
+            logDir = tempDir,
+            topics = listOf(
+                TestLogFixtures.TopicSpec(
+                    name = "persisted-topic",
+                    topicId = topicId,
+                    partitionIndices = listOf(0),
+                ),
+            ),
+        )
+
+        val router = newRouter(tempDir)
+        val recordBatchBytes = TestLogFixtures.encodeMessageBatch(
+            baseOffset = 0L,
+            records = listOf(null to "single-persisted-message"),
+        )
+
+        val produceReq = TestLogFixtures.buildProduceV11Payload(
+            correlationId = 670,
+            topics = listOf("persisted-topic" to listOf(0 to recordBatchBytes)),
+        )
+
+        assertSinglePartitionProduceResponse(
+            framedResponse = router.route(produceReq),
+            expectedCorrelationId = 670,
+            expectedTopicName = "persisted-topic",
+            expectedPartitionIndex = 0,
+            expectedErrorCode = ErrorCode.NONE,
+            expectedBaseOffset = 0L,
+            expectedLogAppendTimeMs = -1L,
+            expectedLogStartOffset = 0L,
+        )
+
+        // Verify exact on-disk file at <log-dir>/<topic-name>-<partition-index>/00000000000000000000.log
+        val expectedLogFile = tempDir.resolve("persisted-topic-0/00000000000000000000.log")
+        assertTrue(Files.isRegularFile(expectedLogFile), "Expected segment log file to be created on disk")
+        assertArrayEquals(recordBatchBytes, Files.readAllBytes(expectedLogFile))
+
+        // Verify full round-trip: Fetch v16 reads back the produced RecordBatch byte-for-byte
+        val fetchReq = TestLogFixtures.buildFetchV16Payload(
+            correlationId = 671,
+            topics = listOf(topicId to listOf(0)),
+        )
+        val fetchReader = assertFramedResponse(router.route(fetchReq))
+        assertEquals(671, fetchReader.readInt32())
+        fetchReader.skipTagBuffer()
+        assertEquals(0, fetchReader.readInt32()) // throttle_time_ms
+        assertEquals(ErrorCode.NONE.code, fetchReader.readInt16())
+        assertEquals(0, fetchReader.readInt32()) // session_id
+
+        val fetchedTopics = fetchReader.readCompactArray { tr ->
+            val id = tr.readUuid()
+            val parts = tr.readCompactArray { pr ->
+                assertEquals(0, pr.readInt32())
+                assertEquals(ErrorCode.NONE.code, pr.readInt16())
+                pr.readInt64()
+                pr.readInt64()
+                pr.readInt64()
+                pr.readCompactArray { it }
+                pr.readInt32()
+                val bytes = pr.readCompactNullableBytes()
+                pr.skipTagBuffer()
+                bytes
+            }
+            tr.skipTagBuffer()
+            id to parts
+        }
+        assertArrayEquals(recordBatchBytes, fetchedTopics.single().second.single())
+    }
+
+    @Test
     fun `KafkaServer handles serial, concurrent, and malformed client connections over TCP`(@TempDir tempDir: Path) {
         val topicId = UUID.randomUUID()
         TestLogFixtures.writeClusterMetadataLog(
             logDir = tempDir,
-            topics = listOf(TestLogFixtures.TopicSpec("events", topicId, listOf(0))),
+            topics = listOf(TestLogFixtures.TopicSpec("events", topicId, listOf(0, 1))),
         )
         val expectedBatches = TestLogFixtures.writeMultipleMessagesTopicLog(
             logDir = tempDir,
@@ -545,16 +621,15 @@ class BrokerApisAndServerTest {
                 badSocket.getOutputStream().flush()
             }
 
-            // 2. Sequential Produce (v11) requests over TCP on the same connection (valid + invalid)
+            // 2. Sequential Produce (v11) requests over TCP on partition 1 + invalid requests
+            val producedBatch = TestLogFixtures.encodeMessageBatch(0L, listOf(null to "tcp-produced-payload"))
             Socket("127.0.0.1", port).use { produceSocket ->
                 val out = produceSocket.getOutputStream()
                 val input = DataInputStream(produceSocket.getInputStream())
-                val batch = TestLogFixtures.encodeMessageBatch(0L, listOf(null to "payload"))
 
-                // Valid topic + valid partition 0
                 val validReq = TestLogFixtures.buildProduceV11Payload(
                     correlationId = 700,
-                    topics = listOf("events" to listOf(0 to batch)),
+                    topics = listOf("events" to listOf(1 to producedBatch)),
                 )
                 out.write(TestLogFixtures.framePayload(validReq))
                 out.flush()
@@ -563,19 +638,22 @@ class BrokerApisAndServerTest {
                     framedResponse = TestLogFixtures.framePayload(validRespBytes),
                     expectedCorrelationId = 700,
                     expectedTopicName = "events",
-                    expectedPartitionIndex = 0,
+                    expectedPartitionIndex = 1,
                     expectedErrorCode = ErrorCode.NONE,
                     expectedBaseOffset = 0L,
                     expectedLogAppendTimeMs = -1L,
                     expectedLogStartOffset = 0L,
                 )
+                assertArrayEquals(
+                    producedBatch,
+                    Files.readAllBytes(tempDir.resolve("events-1/00000000000000000000.log")),
+                )
 
-                // Invalid partition & invalid topic on same socket
                 listOf("events" to 99, "unknown-topic" to 0).forEachIndexed { idx, (topic, part) ->
                     val corrId = 701 + idx
                     val req = TestLogFixtures.buildProduceV11Payload(
                         correlationId = corrId,
-                        topics = listOf(topic to listOf(part to batch)),
+                        topics = listOf(topic to listOf(part to producedBatch)),
                     )
                     out.write(TestLogFixtures.framePayload(req))
                     out.flush()
@@ -596,7 +674,7 @@ class BrokerApisAndServerTest {
                 }
             }
 
-            // 3. Concurrent clients sending multiple sequential Fetch (v16) requests reading multiple batches from disk
+            // 3. Concurrent clients sending multiple sequential Fetch (v16) requests reading partition 0 from disk
             Executors.newVirtualThreadPerTaskExecutor().use { pool ->
                 val tasks = (1..4).map { clientIdx ->
                     Callable {

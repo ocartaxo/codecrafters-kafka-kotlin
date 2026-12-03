@@ -8,6 +8,7 @@ import kafka.protocol.KafkaReader
 import kafka.protocol.KafkaWriter
 import kafka.protocol.RequestHeader
 import kafka.protocol.writeResponseHeaderV1
+import kafka.storage.PartitionLogStore
 
 data class ProducePartitionRequest(
     val partitionIndex: Int,
@@ -87,6 +88,7 @@ object ProduceApi {
         header: RequestHeader,
         reader: KafkaReader,
         metadata: ClusterMetadata,
+        partitionLogStore: PartitionLogStore,
     ): ByteArray {
         if (!ApiKey.PRODUCE.isVersionSupported(header.apiVersion)) {
             return ApiVersionsApi.handle(header)
@@ -97,7 +99,7 @@ object ProduceApi {
             ProduceTopicResponse(
                 name = topic.name,
                 partitions = topic.partitions.map { partition ->
-                    buildPartitionResponse(topic.name, partition, metadata)
+                    processPartitionProduce(topic.name, partition, metadata, partitionLogStore)
                 },
             )
         }
@@ -105,12 +107,13 @@ object ProduceApi {
         return writeProduceResponse(header.correlationId, topicResponses)
     }
 
-    private fun buildPartitionResponse(
+    private fun processPartitionProduce(
         topicName: String,
         partition: ProducePartitionRequest,
         metadata: ClusterMetadata,
+        partitionLogStore: PartitionLogStore,
     ): ProducePartitionResponse =
-        when (metadata.validateTopicPartition(topicName, partition.partitionIndex)) {
+        when (val validation = metadata.validateTopicPartition(topicName, partition.partitionIndex)) {
             PartitionValidationResult.UnknownTopicOrPartition -> ProducePartitionResponse(
                 partitionIndex = partition.partitionIndex,
                 errorCode = ErrorCode.UNKNOWN_TOPIC_OR_PARTITION,
@@ -119,13 +122,20 @@ object ProduceApi {
                 logStartOffset = -1L,
             )
 
-            is PartitionValidationResult.Valid -> ProducePartitionResponse(
-                partitionIndex = partition.partitionIndex,
-                errorCode = ErrorCode.NONE,
-                baseOffset = 0L,
-                logAppendTimeMs = -1L,
-                logStartOffset = 0L,
-            )
+            is PartitionValidationResult.Valid -> {
+                val appendResult = partitionLogStore.appendRecordBatches(
+                    topicName = validation.topic.name,
+                    partitionIndex = validation.partition.partitionIndex,
+                    recordsBytes = partition.recordsBytes,
+                )
+                ProducePartitionResponse(
+                    partitionIndex = partition.partitionIndex,
+                    errorCode = ErrorCode.NONE,
+                    baseOffset = appendResult.baseOffset,
+                    logAppendTimeMs = -1L,
+                    logStartOffset = appendResult.logStartOffset,
+                )
+            }
         }
 
     private fun writeProduceResponse(
