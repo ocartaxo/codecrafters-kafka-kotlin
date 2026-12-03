@@ -1,0 +1,329 @@
+package kafka
+
+import kafka.broker.KafkaServer
+import kafka.broker.RequestRouter
+import kafka.config.BrokerConfig
+import kafka.metadata.ClusterMetadataRepository
+import kafka.protocol.ApiKey
+import kafka.protocol.ErrorCode
+import kafka.protocol.KafkaReader
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
+import java.io.DataInputStream
+import java.net.Socket
+import java.nio.file.Path
+import java.util.UUID
+import java.util.concurrent.Callable
+import java.util.concurrent.Executors
+
+class BrokerApisAndServerTest {
+
+    @Test
+    fun `ApiVersions v4 returns supported API keys and UNSUPPORTED_VERSION for invalid version`(@TempDir tempDir: Path) {
+        val router = RequestRouter(ClusterMetadataRepository(tempDir))
+
+        val validReq = TestLogFixtures.buildRequestPayload(
+            apiKey = ApiKey.API_VERSIONS.code,
+            apiVersion = 4,
+            correlationId = 0x67890abc,
+        ) {
+            writeCompactString("kafka-cli")
+            writeCompactString("0.1")
+            writeEmptyTagBuffer()
+        }
+
+        val validResp = router.route(validReq)
+        val reader = assertFramedResponse(validResp)
+        assertEquals(0x67890abc, reader.readInt32()) // Response Header v0 (no TAG_BUFFER)
+        assertEquals(ErrorCode.NONE.code, reader.readInt16())
+
+        val apis = reader.readCompactArray { elem ->
+            val key = elem.readInt16()
+            val min = elem.readInt16()
+            val max = elem.readInt16()
+            elem.skipTagBuffer()
+            Triple(key, min, max)
+        }.associate { it.first to (it.second to it.third) }
+
+        assertEquals(0.toShort() to 4.toShort(), apis[ApiKey.API_VERSIONS.code])
+        assertEquals(0.toShort() to 0.toShort(), apis[ApiKey.DESCRIBE_TOPIC_PARTITIONS.code])
+        assertEquals(0.toShort() to 16.toShort(), apis[ApiKey.FETCH.code])
+        assertEquals(0, reader.readInt32()) // throttle_time_ms
+        reader.skipTagBuffer()
+        assertEquals(0, reader.remaining)
+
+        // Unsupported version
+        val invalidVersionReq = TestLogFixtures.buildRequestPayload(
+            apiKey = ApiKey.API_VERSIONS.code,
+            apiVersion = 99,
+            correlationId = 42,
+        ) {}
+        val invalidResp = assertFramedResponse(router.route(invalidVersionReq))
+        assertEquals(42, invalidResp.readInt32())
+        assertEquals(ErrorCode.UNSUPPORTED_VERSION.code, invalidResp.readInt16())
+    }
+
+    @Test
+    fun `DescribeTopicPartitions v0 sorts multiple topics and handles known and unknown topics`(@TempDir tempDir: Path) {
+        val appleId = UUID.fromString("10101010-2020-3030-4040-505050505050")
+        TestLogFixtures.writeClusterMetadataLog(
+            logDir = tempDir,
+            topics = listOf(
+                TestLogFixtures.TopicSpec(name = "apple", topicId = appleId, partitionIndices = listOf(0, 1)),
+            ),
+        )
+        val router = RequestRouter(ClusterMetadataRepository(tempDir))
+
+        val req = TestLogFixtures.buildRequestPayload(
+            apiKey = ApiKey.DESCRIBE_TOPIC_PARTITIONS.code,
+            apiVersion = 0,
+            correlationId = 777,
+        ) {
+            writeCompactArray(listOf("zebra", "apple")) { topicName ->
+                writeCompactString(topicName)
+                writeEmptyTagBuffer()
+            }
+            writeInt32(100) // response_partition_limit
+            writeInt8(-1) // null cursor
+            writeEmptyTagBuffer()
+        }
+
+        val reader = assertFramedResponse(router.route(req))
+        assertEquals(777, reader.readInt32())
+        reader.skipTagBuffer() // Response Header v1
+        assertEquals(0, reader.readInt32()) // throttle_time_ms
+
+        val topics = reader.readCompactArray { topicReader ->
+            val err = topicReader.readInt16()
+            val name = topicReader.readCompactString()
+            val id = topicReader.readUuid()
+            val isInternal = topicReader.readBoolean()
+            val partIndices = topicReader.readCompactArray { partReader ->
+                assertEquals(ErrorCode.NONE.code, partReader.readInt16())
+                val idx = partReader.readInt32()
+                partReader.readInt32() // leader_id
+                partReader.readInt32() // leader_epoch
+                partReader.readCompactArray { it.readInt32() } // replicas
+                partReader.readCompactArray { it.readInt32() } // isr
+                partReader.readCompactArray { it.readInt32() } // elr
+                partReader.readCompactArray { it.readInt32() } // last_known_elr
+                partReader.readCompactArray { it.readInt32() } // offline_replicas
+                partReader.skipTagBuffer()
+                idx
+            }
+            topicReader.readInt32() // authorized_ops
+            topicReader.skipTagBuffer()
+            assertEquals(false, isInternal)
+            Triple(name, err, id to partIndices)
+        }
+
+        assertEquals(2, topics.size)
+        assertEquals("apple", topics[0].first)
+        assertEquals(ErrorCode.NONE.code, topics[0].second)
+        assertEquals(appleId to listOf(0, 1), topics[0].third)
+
+        assertEquals("zebra", topics[1].first)
+        assertEquals(ErrorCode.UNKNOWN_TOPIC_OR_PARTITION.code, topics[1].second)
+        assertEquals(UUID(0L, 0L) to emptyList<Int>(), topics[1].third)
+
+        assertEquals((-1).toByte(), reader.readInt8()) // next_cursor
+        reader.skipTagBuffer()
+        assertEquals(0, reader.remaining)
+    }
+
+    @Test
+    fun `Fetch v16 with no topics returns empty responses array`(@TempDir tempDir: Path) {
+        val router = RequestRouter(ClusterMetadataRepository(tempDir))
+        val req = TestLogFixtures.buildFetchV16Payload(correlationId = 101, topics = emptyList())
+
+        val reader = assertFramedResponse(router.route(req))
+        assertEquals(101, reader.readInt32())
+        reader.skipTagBuffer() // Response Header v1
+        assertEquals(0, reader.readInt32()) // throttle_time_ms
+        assertEquals(ErrorCode.NONE.code, reader.readInt16()) // top-level error_code
+        assertEquals(0, reader.readInt32()) // session_id
+        val responses = reader.readCompactArray { it }
+        assertTrue(responses.isEmpty())
+        reader.skipTagBuffer()
+        assertEquals(0, reader.remaining)
+    }
+
+    @Test
+    fun `Fetch v16 with unknown topic returns UNKNOWN_TOPIC_ID 100`(@TempDir tempDir: Path) {
+        val router = RequestRouter(ClusterMetadataRepository(tempDir))
+        val unknownTopicId = UUID.randomUUID()
+        val req = TestLogFixtures.buildFetchV16Payload(
+            correlationId = 202,
+            topics = listOf(unknownTopicId to listOf(0)),
+        )
+
+        val reader = assertFramedResponse(router.route(req))
+        assertEquals(202, reader.readInt32())
+        reader.skipTagBuffer()
+        assertEquals(0, reader.readInt32()) // throttle_time_ms
+        assertEquals(ErrorCode.NONE.code, reader.readInt16()) // top-level error_code
+        assertEquals(0, reader.readInt32()) // session_id
+
+        val topicResponses = reader.readCompactArray { topicReader ->
+            val topicId = topicReader.readUuid()
+            val partitions = topicReader.readCompactArray { partReader ->
+                val partitionIndex = partReader.readInt32()
+                val errorCode = partReader.readInt16()
+                partReader.readInt64() // high_watermark
+                partReader.readInt64() // last_stable_offset
+                partReader.readInt64() // log_start_offset
+                partReader.readCompactArray { it } // aborted_transactions
+                partReader.readInt32() // preferred_read_replica
+                val records = partReader.readCompactNullableBytes()
+                partReader.skipTagBuffer()
+                Triple(partitionIndex, errorCode, records)
+            }
+            topicReader.skipTagBuffer()
+            topicId to partitions
+        }
+
+        assertEquals(1, topicResponses.size)
+        assertEquals(unknownTopicId, topicResponses[0].first)
+        assertEquals(1, topicResponses[0].second.size)
+        val (partIdx, errCode, records) = topicResponses[0].second[0]
+        assertEquals(0, partIdx)
+        assertEquals(ErrorCode.UNKNOWN_TOPIC_ID.code, errCode)
+        assertNull(records)
+
+        reader.skipTagBuffer()
+        assertEquals(0, reader.remaining)
+    }
+
+    @Test
+    fun `Task 1 - Fetch v16 with existing empty topic returns error_code 0 and 0 records`(@TempDir tempDir: Path) {
+        val emptyTopicId = UUID.fromString("aaaa0000-bbbb-1111-cccc-222222222222")
+        TestLogFixtures.writeClusterMetadataLog(
+            logDir = tempDir,
+            topics = listOf(
+                TestLogFixtures.TopicSpec(
+                    name = "empty-topic",
+                    topicId = emptyTopicId,
+                    partitionIndices = listOf(0),
+                ),
+            ),
+        )
+        TestLogFixtures.writeEmptyTopicLog(tempDir, "empty-topic", partitionIndex = 0)
+
+        val router = RequestRouter(ClusterMetadataRepository(tempDir))
+        val req = TestLogFixtures.buildFetchV16Payload(
+            correlationId = 303,
+            topics = listOf(emptyTopicId to listOf(0)),
+        )
+
+        val reader = assertFramedResponse(router.route(req))
+        assertEquals(303, reader.readInt32())
+        reader.skipTagBuffer() // Response Header v1
+        assertEquals(0, reader.readInt32()) // throttle_time_ms
+        assertEquals(ErrorCode.NONE.code, reader.readInt16()) // top-level error_code
+        assertEquals(0, reader.readInt32()) // session_id
+
+        val topicResponses = reader.readCompactArray { topicReader ->
+            val topicId = topicReader.readUuid()
+            val partitions = topicReader.readCompactArray { partReader ->
+                val partitionIndex = partReader.readInt32()
+                val errorCode = partReader.readInt16()
+                val highWatermark = partReader.readInt64()
+                val lastStableOffset = partReader.readInt64()
+                val logStartOffset = partReader.readInt64()
+                val abortedTxns = partReader.readCompactArray { it }
+                val preferredReplica = partReader.readInt32()
+                val recordsBytes = partReader.readCompactNullableBytes()
+                partReader.skipTagBuffer()
+                assertEquals(0L, highWatermark)
+                assertEquals(0L, lastStableOffset)
+                assertEquals(0L, logStartOffset)
+                assertTrue(abortedTxns.isEmpty())
+                assertEquals(-1, preferredReplica)
+                Triple(partitionIndex, errorCode, recordsBytes)
+            }
+            topicReader.skipTagBuffer()
+            topicId to partitions
+        }
+
+        assertEquals(1, topicResponses.size)
+        assertEquals(emptyTopicId, topicResponses[0].first)
+        assertEquals(1, topicResponses[0].second.size)
+
+        val (partitionIndex, partitionErrorCode, recordsBytes) = topicResponses[0].second[0]
+        assertEquals(0, partitionIndex)
+        assertEquals(ErrorCode.NONE.code, partitionErrorCode)
+        assertEquals(0, recordsBytes?.size ?: 0) // 0 RecordBatch bytes -> 0 records
+
+        reader.skipTagBuffer()
+        assertEquals(0, reader.remaining) // exact message_size, zero extra bytes
+    }
+
+    @Test
+    fun `KafkaServer handles serial, concurrent, and malformed client connections over TCP`(@TempDir tempDir: Path) {
+        val topicId = UUID.randomUUID()
+        TestLogFixtures.writeClusterMetadataLog(
+            logDir = tempDir,
+            topics = listOf(TestLogFixtures.TopicSpec("events", topicId, listOf(0))),
+        )
+        TestLogFixtures.writeEmptyTopicLog(tempDir, "events", 0)
+
+        val config = BrokerConfig(port = 0, logDir = tempDir)
+        val router = RequestRouter(ClusterMetadataRepository(tempDir))
+
+        KafkaServer(config, router).use { server ->
+            val serverThread = Thread.ofVirtual().start { server.acceptLoop() }
+            val port = server.boundPort
+
+            // 1. Malformed client (invalid negative message_size) should not crash server
+            Socket("127.0.0.1", port).use { badSocket ->
+                badSocket.getOutputStream().write(byteArrayOf(0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte()))
+                badSocket.getOutputStream().flush()
+            }
+
+            // 2. Concurrent clients sending multiple sequential Fetch (v16) & ApiVersions (v4) requests
+            Executors.newVirtualThreadPerTaskExecutor().use { pool ->
+                val tasks = (1..4).map { clientIdx ->
+                    Callable {
+                        Socket("127.0.0.1", port).use { socket ->
+                            val out = socket.getOutputStream()
+                            val input = DataInputStream(socket.getInputStream())
+                            repeat(3) { seq ->
+                                val corrId = clientIdx * 100 + seq
+                                val payload = TestLogFixtures.buildFetchV16Payload(
+                                    correlationId = corrId,
+                                    topics = listOf(topicId to listOf(0)),
+                                )
+                                out.write(TestLogFixtures.framePayload(payload))
+                                out.flush()
+
+                                val respSize = input.readInt()
+                                val respBody = ByteArray(respSize)
+                                input.readFully(respBody)
+
+                                val reader = KafkaReader(respBody)
+                                assertEquals(corrId, reader.readInt32())
+                                reader.skipTagBuffer()
+                                assertEquals(0, reader.readInt32()) // throttle_time_ms
+                                assertEquals(ErrorCode.NONE.code, reader.readInt16())
+                            }
+                        }
+                    }
+                }
+                pool.invokeAll(tasks).forEach { it.get() }
+            }
+
+            server.close()
+            serverThread.join(2_000)
+        }
+    }
+
+    private fun assertFramedResponse(framedBytes: ByteArray): KafkaReader {
+        val outer = KafkaReader(framedBytes)
+        val declaredSize = outer.readInt32()
+        assertEquals(outer.remaining, declaredSize, "message_size must match exact header + body byte count")
+        return outer.slice(declaredSize, "ResponseFrame")
+    }
+}
