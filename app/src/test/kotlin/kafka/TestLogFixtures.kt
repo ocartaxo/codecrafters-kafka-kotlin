@@ -62,19 +62,38 @@ object TestLogFixtures {
         partitionIndex: Int = 0,
         messageValue: String = "Hello World!",
         key: String? = null,
-    ): ByteArray {
+    ): ByteArray =
+        writeMultipleMessagesTopicLog(
+            logDir = logDir,
+            topicName = topicName,
+            partitionIndex = partitionIndex,
+            messages = listOf(key to messageValue),
+        ).single()
+
+    fun writeMultipleMessagesTopicLog(
+        logDir: Path,
+        topicName: String,
+        partitionIndex: Int = 0,
+        messages: List<Pair<String?, String>>,
+    ): List<ByteArray> {
         val partitionDir = logDir.resolve("$topicName-$partitionIndex")
         Files.createDirectories(partitionDir)
         val logFile = partitionDir.resolve("00000000000000000000.log")
 
-        val recordBytes = encodeRecord(
-            offsetDelta = 0,
-            key = key?.toByteArray(Charsets.UTF_8),
-            value = messageValue.toByteArray(Charsets.UTF_8),
-        )
-        val recordBatchBytes = encodeRecordBatch(baseOffset = 0L, records = listOf(recordBytes))
-        Files.write(logFile, recordBatchBytes)
-        return recordBatchBytes
+        val batches = messages.mapIndexed { index, (key, messageValue) ->
+            val recordBytes = encodeRecord(
+                offsetDelta = 0,
+                key = key?.toByteArray(Charsets.UTF_8),
+                value = messageValue.toByteArray(Charsets.UTF_8),
+            )
+            encodeRecordBatch(baseOffset = index.toLong(), records = listOf(recordBytes))
+        }
+
+        val combined = KafkaWriter().apply {
+            batches.forEach { writeRawBytes(it) }
+        }.toByteArray()
+        Files.write(logFile, combined)
+        return batches
     }
 
     fun encodeRecordBatch(baseOffset: Long, records: List<ByteArray>): ByteArray {
@@ -203,6 +222,7 @@ object TestLogFixtures {
     fun buildFetchV16Payload(
         correlationId: Int,
         topics: List<Pair<UUID, List<Int>>>,
+        fetchOffset: Long = 0L,
     ): ByteArray = buildRequestPayload(
         apiKey = ApiKey.FETCH.code,
         apiVersion = 16,
@@ -219,7 +239,7 @@ object TestLogFixtures {
             writeCompactArray(partitions) { partitionIndex ->
                 writeInt32(partitionIndex)
                 writeInt32(-1) // current_leader_epoch
-                writeInt64(0L) // fetch_offset
+                writeInt64(fetchOffset) // fetch_offset
                 writeInt32(-1) // last_fetched_epoch
                 writeInt64(-1L) // log_start_offset
                 writeInt32(1_048_576) // partition_max_bytes

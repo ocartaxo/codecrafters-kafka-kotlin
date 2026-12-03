@@ -7,6 +7,7 @@ import kafka.metadata.ClusterMetadataRepository
 import kafka.protocol.ApiKey
 import kafka.protocol.ErrorCode
 import kafka.protocol.KafkaReader
+import kafka.protocol.KafkaWriter
 import kafka.storage.PartitionLogStore
 import org.junit.jupiter.api.Assertions.assertArrayEquals
 import org.junit.jupiter.api.Assertions.assertEquals
@@ -329,11 +330,94 @@ class BrokerApisAndServerTest {
         assertNotNull(recordsBytes)
         assertArrayEquals(expectedBatchBytes, recordsBytes)
 
-        // Verify the returned payload decodes cleanly as 1 RecordBatch with 1 record
         val batchReader = KafkaReader(recordsBytes ?: ByteArray(0))
         assertEquals(0L, batchReader.readInt64()) // base_offset
         val batchLen = batchReader.readInt32()
         assertEquals(batchReader.remaining, batchLen)
+
+        reader.skipTagBuffer()
+        assertEquals(0, reader.remaining) // exact message_size, zero extra bytes
+    }
+
+    @Test
+    fun `Task 3 - Fetch v16 with multiple messages on disk returns all RecordBatches for requested partition`(@TempDir tempDir: Path) {
+        val multiMsgTopicId = UUID.fromString("99999999-8888-7777-6666-555555555555")
+        val targetPartition = 1
+        TestLogFixtures.writeClusterMetadataLog(
+            logDir = tempDir,
+            topics = listOf(
+                TestLogFixtures.TopicSpec(
+                    name = "multi-events",
+                    topicId = multiMsgTopicId,
+                    partitionIndices = listOf(0, targetPartition),
+                ),
+            ),
+        )
+        val expectedBatches = TestLogFixtures.writeMultipleMessagesTopicLog(
+            logDir = tempDir,
+            topicName = "multi-events",
+            partitionIndex = targetPartition,
+            messages = listOf(
+                null to "msg-one",
+                null to "msg-two",
+                null to "msg-three",
+            ),
+        )
+        val expectedConcatenated = KafkaWriter().apply {
+            expectedBatches.forEach { writeRawBytes(it) }
+        }.toByteArray()
+
+        val router = newRouter(tempDir)
+        val req = TestLogFixtures.buildFetchV16Payload(
+            correlationId = 505,
+            topics = listOf(multiMsgTopicId to listOf(targetPartition)),
+        )
+
+        val reader = assertFramedResponse(router.route(req))
+        assertEquals(505, reader.readInt32())
+        reader.skipTagBuffer() // Response Header v1
+        assertEquals(0, reader.readInt32()) // throttle_time_ms
+        assertEquals(ErrorCode.NONE.code, reader.readInt16()) // top-level error_code
+        assertEquals(0, reader.readInt32()) // session_id
+
+        val topicResponses = reader.readCompactArray { topicReader ->
+            val topicId = topicReader.readUuid()
+            val partitions = topicReader.readCompactArray { partReader ->
+                val partitionIndex = partReader.readInt32()
+                val errorCode = partReader.readInt16()
+                partReader.readInt64() // high_watermark
+                partReader.readInt64() // last_stable_offset
+                partReader.readInt64() // log_start_offset
+                val abortedTxns = partReader.readCompactArray { it }
+                partReader.readInt32() // preferred_read_replica
+                val recordsBytes = partReader.readCompactNullableBytes()
+                partReader.skipTagBuffer()
+                assertTrue(abortedTxns.isEmpty())
+                Triple(partitionIndex, errorCode, recordsBytes)
+            }
+            topicReader.skipTagBuffer()
+            topicId to partitions
+        }
+
+        assertEquals(1, topicResponses.size)
+        assertEquals(multiMsgTopicId, topicResponses[0].first)
+        assertEquals(1, topicResponses[0].second.size)
+
+        val (partitionIndex, partitionErrorCode, recordsBytes) = topicResponses[0].second[0]
+        assertEquals(targetPartition, partitionIndex)
+        assertEquals(ErrorCode.NONE.code, partitionErrorCode)
+        assertNotNull(recordsBytes)
+        assertArrayEquals(expectedConcatenated, recordsBytes)
+
+        // Decode back each RecordBatch from COMPACT_RECORDS and assert exact count = 3
+        val batchesReader = KafkaReader(recordsBytes ?: ByteArray(0))
+        val decodedBaseOffsets = mutableListOf<Long>()
+        while (batchesReader.remaining > 0) {
+            decodedBaseOffsets += batchesReader.readInt64()
+            val batchLength = batchesReader.readInt32()
+            batchesReader.skipBytes(batchLength, "RecordBatchBody")
+        }
+        assertEquals(listOf(0L, 1L, 2L), decodedBaseOffsets)
 
         reader.skipTagBuffer()
         assertEquals(0, reader.remaining) // exact message_size, zero extra bytes
@@ -346,7 +430,13 @@ class BrokerApisAndServerTest {
             logDir = tempDir,
             topics = listOf(TestLogFixtures.TopicSpec("events", topicId, listOf(0))),
         )
-        val expectedBatch = TestLogFixtures.writeSingleMessageTopicLog(tempDir, "events", 0, "tcp-event")
+        val expectedBatches = TestLogFixtures.writeMultipleMessagesTopicLog(
+            logDir = tempDir,
+            topicName = "events",
+            partitionIndex = 0,
+            messages = listOf(null to "tcp-event-1", null to "tcp-event-2"),
+        )
+        val expectedBytes = KafkaWriter().apply { expectedBatches.forEach { writeRawBytes(it) } }.toByteArray()
 
         val config = BrokerConfig(port = 0, logDir = tempDir)
         val router = newRouter(tempDir)
@@ -361,7 +451,7 @@ class BrokerApisAndServerTest {
                 badSocket.getOutputStream().flush()
             }
 
-            // 2. Concurrent clients sending multiple sequential Fetch (v16) requests reading from disk
+            // 2. Concurrent clients sending multiple sequential Fetch (v16) requests reading multiple batches from disk
             Executors.newVirtualThreadPerTaskExecutor().use { pool ->
                 val tasks = (1..4).map { clientIdx ->
                     Callable {
@@ -404,7 +494,7 @@ class BrokerApisAndServerTest {
                                     tr.skipTagBuffer()
                                     parts
                                 }
-                                assertArrayEquals(expectedBatch, topics[0][0])
+                                assertArrayEquals(expectedBytes, topics[0][0])
                             }
                         }
                     }

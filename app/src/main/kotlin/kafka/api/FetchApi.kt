@@ -171,9 +171,10 @@ object FetchApi {
             }
         } else {
             requestedPartitions.map { reqPartition ->
-                val batchBytes = partitionLogStore.readSingleBatchBytes(
+                val batchesBytes = partitionLogStore.readRecordBatchesBytes(
                     topicName = topicMetadata.name,
                     partitionIndex = reqPartition.partitionIndex,
+                    fetchOffset = reqPartition.fetchOffset,
                 )
                 FetchPartitionResponse(
                     partitionIndex = reqPartition.partitionIndex,
@@ -182,7 +183,7 @@ object FetchApi {
                     lastStableOffset = 0L,
                     logStartOffset = 0L,
                     preferredReadReplica = -1,
-                    recordsBytes = batchBytes,
+                    recordsBytes = batchesBytes,
                 )
             }
         }
