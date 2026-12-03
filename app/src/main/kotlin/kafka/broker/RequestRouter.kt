@@ -3,6 +3,7 @@ package kafka.broker
 import kafka.api.ApiVersionsApi
 import kafka.api.DescribeTopicPartitionsApi
 import kafka.api.FetchApi
+import kafka.api.ProduceApi
 import kafka.metadata.ClusterMetadataRepository
 import kafka.protocol.ApiKey
 import kafka.protocol.KafkaReader
@@ -23,7 +24,9 @@ class RequestRouter(
                 DescribeTopicPartitionsApi.handle(header, reader, metadataRepository.load())
             ApiKey.FETCH ->
                 FetchApi.handle(header, reader, metadataRepository.load(), partitionLogStore)
-            ApiKey.PRODUCE, null -> ApiVersionsApi.handle(header)
+            ApiKey.PRODUCE ->
+                ProduceApi.handle(header, reader)
+            null -> ApiVersionsApi.handle(header)
         }
     }
 }

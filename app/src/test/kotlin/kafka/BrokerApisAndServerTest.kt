@@ -55,7 +55,7 @@ class BrokerApisAndServerTest {
             Triple(key, min, max)
         }.associate { it.first to (it.second to it.third) }
 
-        assertEquals(0.toShort() to 11.toShort(), apis[0.toShort()]) // Produce (API key 0)
+        assertEquals(0.toShort() to 11.toShort(), apis[ApiKey.PRODUCE.code])
         assertEquals(0.toShort() to 16.toShort(), apis[ApiKey.FETCH.code])
         assertEquals(0.toShort() to 4.toShort(), apis[ApiKey.API_VERSIONS.code])
         assertEquals(0.toShort() to 0.toShort(), apis[ApiKey.DESCRIBE_TOPIC_PARTITIONS.code])
@@ -410,7 +410,6 @@ class BrokerApisAndServerTest {
         assertNotNull(recordsBytes)
         assertArrayEquals(expectedConcatenated, recordsBytes)
 
-        // Decode back each RecordBatch from COMPACT_RECORDS and assert exact count = 3
         val batchesReader = KafkaReader(recordsBytes ?: ByteArray(0))
         val decodedBaseOffsets = mutableListOf<Long>()
         while (batchesReader.remaining > 0) {
@@ -421,7 +420,45 @@ class BrokerApisAndServerTest {
         assertEquals(listOf(0L, 1L, 2L), decodedBaseOffsets)
 
         reader.skipTagBuffer()
-        assertEquals(0, reader.remaining) // exact message_size, zero extra bytes
+        assertEquals(0, reader.remaining)
+    }
+
+    @Test
+    fun `Task 5 - Produce v11 responds with UNKNOWN_TOPIC_OR_PARTITION 3 for invalid topic or invalid partition`(@TempDir tempDir: Path) {
+        val knownTopicId = UUID.fromString("abcd1234-0000-1111-2222-333344445555")
+        TestLogFixtures.writeClusterMetadataLog(
+            logDir = tempDir,
+            topics = listOf(
+                TestLogFixtures.TopicSpec(name = "known-topic", topicId = knownTopicId, partitionIndices = listOf(0)),
+            ),
+        )
+        val router = newRouter(tempDir)
+        val sampleBatch = TestLogFixtures.encodeMessageBatch(baseOffset = 0L, records = listOf(null to "hello"))
+
+        // Case 1: valid topic, invalid partition (99)
+        val invalidPartitionReq = TestLogFixtures.buildProduceV11Payload(
+            correlationId = 601,
+            topics = listOf("known-topic" to listOf(99 to sampleBatch)),
+        )
+        assertInvalidProduceResponse(
+            framedResponse = router.route(invalidPartitionReq),
+            expectedCorrelationId = 601,
+            expectedTopicName = "known-topic",
+            expectedPartitionIndex = 99,
+        )
+
+        // Case 2: invalid topic, partition 0 (with non-null transactionalId to test full ProduceRequest parsing)
+        val invalidTopicReq = TestLogFixtures.buildProduceV11Payload(
+            correlationId = 602,
+            transactionalId = "txn-1",
+            topics = listOf("missing-topic" to listOf(0 to sampleBatch)),
+        )
+        assertInvalidProduceResponse(
+            framedResponse = router.route(invalidTopicReq),
+            expectedCorrelationId = 602,
+            expectedTopicName = "missing-topic",
+            expectedPartitionIndex = 0,
+        )
     }
 
     @Test
@@ -452,7 +489,34 @@ class BrokerApisAndServerTest {
                 badSocket.getOutputStream().flush()
             }
 
-            // 2. Concurrent clients sending multiple sequential Fetch (v16) requests reading multiple batches from disk
+            // 2. Sequential Produce (v11) requests over TCP on the same connection
+            Socket("127.0.0.1", port).use { produceSocket ->
+                val out = produceSocket.getOutputStream()
+                val input = DataInputStream(produceSocket.getInputStream())
+                val batch = TestLogFixtures.encodeMessageBatch(0L, listOf(null to "payload"))
+
+                listOf("events" to 99, "unknown-topic" to 0).forEachIndexed { idx, (topic, part) ->
+                    val corrId = 700 + idx
+                    val req = TestLogFixtures.buildProduceV11Payload(
+                        correlationId = corrId,
+                        topics = listOf(topic to listOf(part to batch)),
+                    )
+                    out.write(TestLogFixtures.framePayload(req))
+                    out.flush()
+
+                    val respSize = input.readInt()
+                    val respBytes = ByteArray(respSize)
+                    input.readFully(respBytes)
+                    assertInvalidProduceResponse(
+                        framedResponse = TestLogFixtures.framePayload(respBytes),
+                        expectedCorrelationId = corrId,
+                        expectedTopicName = topic,
+                        expectedPartitionIndex = part,
+                    )
+                }
+            }
+
+            // 3. Concurrent clients sending multiple sequential Fetch (v16) requests reading multiple batches from disk
             Executors.newVirtualThreadPerTaskExecutor().use { pool ->
                 val tasks = (1..4).map { clientIdx ->
                     Callable {
@@ -506,6 +570,55 @@ class BrokerApisAndServerTest {
             server.close()
             serverThread.join(2_000)
         }
+    }
+
+    private fun assertInvalidProduceResponse(
+        framedResponse: ByteArray,
+        expectedCorrelationId: Int,
+        expectedTopicName: String,
+        expectedPartitionIndex: Int,
+    ) {
+        val reader = assertFramedResponse(framedResponse)
+        assertEquals(expectedCorrelationId, reader.readInt32())
+        reader.skipTagBuffer() // Response Header v1
+
+        val topics = reader.readCompactArray { topicReader ->
+            val name = topicReader.readCompactString()
+            val partitions = topicReader.readCompactArray { partReader ->
+                val index = partReader.readInt32()
+                val errorCode = partReader.readInt16()
+                val baseOffset = partReader.readInt64()
+                val logAppendTimeMs = partReader.readInt64()
+                val logStartOffset = partReader.readInt64()
+                val recordErrors = partReader.readCompactArray { errReader ->
+                    val batchIdx = errReader.readInt32()
+                    val msg = errReader.readCompactNullableString()
+                    errReader.skipTagBuffer()
+                    batchIdx to msg
+                }
+                val errorMessage = partReader.readCompactNullableString()
+                partReader.skipTagBuffer()
+
+                assertEquals(expectedPartitionIndex, index)
+                assertEquals(ErrorCode.UNKNOWN_TOPIC_OR_PARTITION.code, errorCode)
+                assertEquals(-1L, baseOffset)
+                assertEquals(-1L, logAppendTimeMs)
+                assertEquals(-1L, logStartOffset)
+                assertTrue(recordErrors.isEmpty())
+                assertNull(errorMessage)
+                index
+            }
+            topicReader.skipTagBuffer()
+            name to partitions
+        }
+
+        assertEquals(1, topics.size)
+        assertEquals(expectedTopicName, topics[0].first)
+        assertEquals(listOf(expectedPartitionIndex), topics[0].second)
+
+        assertEquals(0, reader.readInt32()) // throttle_time_ms
+        reader.skipTagBuffer()
+        assertEquals(0, reader.remaining) // exact message_size, zero extra bytes
     }
 
     private fun assertFramedResponse(framedBytes: ByteArray): KafkaReader {

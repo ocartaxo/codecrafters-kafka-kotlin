@@ -81,12 +81,7 @@ object TestLogFixtures {
         val logFile = partitionDir.resolve("00000000000000000000.log")
 
         val batches = messages.mapIndexed { index, (key, messageValue) ->
-            val recordBytes = encodeRecord(
-                offsetDelta = 0,
-                key = key?.toByteArray(Charsets.UTF_8),
-                value = messageValue.toByteArray(Charsets.UTF_8),
-            )
-            encodeRecordBatch(baseOffset = index.toLong(), records = listOf(recordBytes))
+            encodeMessageBatch(baseOffset = index.toLong(), records = listOf(key to messageValue))
         }
 
         val combined = KafkaWriter().apply {
@@ -94,6 +89,20 @@ object TestLogFixtures {
         }.toByteArray()
         Files.write(logFile, combined)
         return batches
+    }
+
+    fun encodeMessageBatch(
+        baseOffset: Long = 0L,
+        records: List<Pair<String?, String>>,
+    ): ByteArray {
+        val encodedRecords = records.mapIndexed { idx, (key, messageValue) ->
+            encodeRecord(
+                offsetDelta = idx,
+                key = key?.toByteArray(Charsets.UTF_8),
+                value = messageValue.toByteArray(Charsets.UTF_8),
+            )
+        }
+        return encodeRecordBatch(baseOffset = baseOffset, records = encodedRecords)
     }
 
     fun encodeRecordBatch(baseOffset: Long, records: List<ByteArray>): ByteArray {
@@ -249,6 +258,32 @@ object TestLogFixtures {
         }
         writeCompactArray(emptyList<Unit>()) {} // forgotten_topics_data
         writeCompactString("") // rack_id
+        writeEmptyTagBuffer()
+    }
+
+    fun buildProduceV11Payload(
+        correlationId: Int,
+        transactionalId: String? = null,
+        acks: Short = -1,
+        timeoutMs: Int = 1_500,
+        topics: List<Pair<String, List<Pair<Int, ByteArray?>>>>,
+    ): ByteArray = buildRequestPayload(
+        apiKey = ApiKey.PRODUCE.code,
+        apiVersion = 11,
+        correlationId = correlationId,
+    ) {
+        writeCompactNullableString(transactionalId)
+        writeInt16(acks)
+        writeInt32(timeoutMs)
+        writeCompactArray(topics) { (topicName, partitions) ->
+            writeCompactString(topicName)
+            writeCompactArray(partitions) { (partitionIndex, recordsBytes) ->
+                writeInt32(partitionIndex)
+                writeCompactRecords(recordsBytes)
+                writeEmptyTagBuffer()
+            }
+            writeEmptyTagBuffer()
+        }
         writeEmptyTagBuffer()
     }
 }
