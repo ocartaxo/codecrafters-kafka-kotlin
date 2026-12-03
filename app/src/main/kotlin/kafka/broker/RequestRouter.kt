@@ -25,7 +25,7 @@ class RequestRouter(
             ApiKey.FETCH ->
                 FetchApi.handle(header, reader, metadataRepository.load(), partitionLogStore)
             ApiKey.PRODUCE ->
-                ProduceApi.handle(header, reader)
+                ProduceApi.handle(header, reader, metadataRepository.load())
             null -> ApiVersionsApi.handle(header)
         }
     }

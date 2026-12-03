@@ -12,13 +12,28 @@ data class PartitionMetadata(
     val leaderEpoch: Int,
     val replicaNodes: List<Int>,
     val isrNodes: List<Int>,
+    val directories: List<UUID> = emptyList(),
 )
 
 data class TopicMetadata(
     val name: String,
     val topicId: UUID,
     val partitions: List<PartitionMetadata>,
-)
+) {
+    private val partitionsByIndex: Map<Int, PartitionMetadata> =
+        partitions.associateBy { it.partitionIndex }
+
+    fun findPartition(partitionIndex: Int): PartitionMetadata? = partitionsByIndex[partitionIndex]
+}
+
+sealed interface PartitionValidationResult {
+    data class Valid(
+        val topic: TopicMetadata,
+        val partition: PartitionMetadata,
+    ) : PartitionValidationResult
+
+    data object UnknownTopicOrPartition : PartitionValidationResult
+}
 
 class ClusterMetadata(topics: Collection<TopicMetadata>) {
     private val byName: Map<String, TopicMetadata> = topics.associateBy { it.name }
@@ -30,6 +45,13 @@ class ClusterMetadata(topics: Collection<TopicMetadata>) {
     fun findByName(name: String): TopicMetadata? = byName[name]
 
     fun findById(topicId: UUID): TopicMetadata? = byId[topicId]
+
+    fun validateTopicPartition(topicName: String, partitionIndex: Int): PartitionValidationResult {
+        val topic = byName[topicName] ?: return PartitionValidationResult.UnknownTopicOrPartition
+        val partition = topic.findPartition(partitionIndex)
+            ?: return PartitionValidationResult.UnknownTopicOrPartition
+        return PartitionValidationResult.Valid(topic = topic, partition = partition)
+    }
 
     companion object {
         val EMPTY: ClusterMetadata = ClusterMetadata(emptyList())
@@ -151,7 +173,7 @@ class ClusterMetadataRepository(logDir: Path) {
             }
 
             PARTITION_RECORD_TYPE -> {
-                valueReader.readUnsignedVarint() // version
+                val version = valueReader.readUnsignedVarint()
                 val partitionIndex = valueReader.readInt32()
                 val topicId = valueReader.readUuid()
                 val replicas = valueReader.readCompactArray { it.readInt32() }
@@ -160,6 +182,14 @@ class ClusterMetadataRepository(logDir: Path) {
                 valueReader.readCompactArray { it.readInt32() } // adding_replicas
                 val leaderId = valueReader.readInt32()
                 val leaderEpoch = valueReader.readInt32()
+                if (valueReader.remaining >= Int.SIZE_BYTES) {
+                    valueReader.readInt32() // partition_epoch
+                }
+                val directories = if (version >= 1 && valueReader.remaining > 0) {
+                    valueReader.readCompactArray { it.readUuid() }
+                } else {
+                    emptyList()
+                }
 
                 partitionsByTopicId
                     .getOrPut(topicId) { mutableMapOf() }[partitionIndex] = PartitionMetadata(
@@ -168,6 +198,7 @@ class ClusterMetadataRepository(logDir: Path) {
                     leaderEpoch = leaderEpoch,
                     replicaNodes = replicas,
                     isrNodes = isr,
+                    directories = directories,
                 )
             }
         }

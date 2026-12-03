@@ -1,5 +1,7 @@
 package kafka.api
 
+import kafka.metadata.ClusterMetadata
+import kafka.metadata.PartitionValidationResult
 import kafka.protocol.ApiKey
 import kafka.protocol.ErrorCode
 import kafka.protocol.KafkaReader
@@ -84,6 +86,7 @@ object ProduceApi {
     fun handle(
         header: RequestHeader,
         reader: KafkaReader,
+        metadata: ClusterMetadata,
     ): ByteArray {
         if (!ApiKey.PRODUCE.isVersionSupported(header.apiVersion)) {
             return ApiVersionsApi.handle(header)
@@ -94,19 +97,36 @@ object ProduceApi {
             ProduceTopicResponse(
                 name = topic.name,
                 partitions = topic.partitions.map { partition ->
-                    ProducePartitionResponse(
-                        partitionIndex = partition.partitionIndex,
-                        errorCode = ErrorCode.UNKNOWN_TOPIC_OR_PARTITION,
-                        baseOffset = -1L,
-                        logAppendTimeMs = -1L,
-                        logStartOffset = -1L,
-                    )
+                    buildPartitionResponse(topic.name, partition, metadata)
                 },
             )
         }
 
         return writeProduceResponse(header.correlationId, topicResponses)
     }
+
+    private fun buildPartitionResponse(
+        topicName: String,
+        partition: ProducePartitionRequest,
+        metadata: ClusterMetadata,
+    ): ProducePartitionResponse =
+        when (metadata.validateTopicPartition(topicName, partition.partitionIndex)) {
+            PartitionValidationResult.UnknownTopicOrPartition -> ProducePartitionResponse(
+                partitionIndex = partition.partitionIndex,
+                errorCode = ErrorCode.UNKNOWN_TOPIC_OR_PARTITION,
+                baseOffset = -1L,
+                logAppendTimeMs = -1L,
+                logStartOffset = -1L,
+            )
+
+            is PartitionValidationResult.Valid -> ProducePartitionResponse(
+                partitionIndex = partition.partitionIndex,
+                errorCode = ErrorCode.NONE,
+                baseOffset = 0L,
+                logAppendTimeMs = -1L,
+                logStartOffset = 0L,
+            )
+        }
 
     private fun writeProduceResponse(
         correlationId: Int,

@@ -440,11 +440,15 @@ class BrokerApisAndServerTest {
             correlationId = 601,
             topics = listOf("known-topic" to listOf(99 to sampleBatch)),
         )
-        assertInvalidProduceResponse(
+        assertSinglePartitionProduceResponse(
             framedResponse = router.route(invalidPartitionReq),
             expectedCorrelationId = 601,
             expectedTopicName = "known-topic",
             expectedPartitionIndex = 99,
+            expectedErrorCode = ErrorCode.UNKNOWN_TOPIC_OR_PARTITION,
+            expectedBaseOffset = -1L,
+            expectedLogAppendTimeMs = -1L,
+            expectedLogStartOffset = -1L,
         )
 
         // Case 2: invalid topic, partition 0 (with non-null transactionalId to test full ProduceRequest parsing)
@@ -453,11 +457,63 @@ class BrokerApisAndServerTest {
             transactionalId = "txn-1",
             topics = listOf("missing-topic" to listOf(0 to sampleBatch)),
         )
-        assertInvalidProduceResponse(
+        assertSinglePartitionProduceResponse(
             framedResponse = router.route(invalidTopicReq),
             expectedCorrelationId = 602,
             expectedTopicName = "missing-topic",
             expectedPartitionIndex = 0,
+            expectedErrorCode = ErrorCode.UNKNOWN_TOPIC_OR_PARTITION,
+            expectedBaseOffset = -1L,
+            expectedLogAppendTimeMs = -1L,
+            expectedLogStartOffset = -1L,
+        )
+    }
+
+    @Test
+    fun `Task 6 - Produce v11 responds with NO_ERROR 0 and base_offset 0 for valid topic and partition`(@TempDir tempDir: Path) {
+        val validTopicId = UUID.fromString("feedface-cafe-babe-1234-567890abcdef")
+        TestLogFixtures.writeClusterMetadataLog(
+            logDir = tempDir,
+            topics = listOf(
+                TestLogFixtures.TopicSpec(
+                    name = "valid-topic",
+                    topicId = validTopicId,
+                    partitionIndices = listOf(0, 2),
+                ),
+            ),
+        )
+        val router = newRouter(tempDir)
+        val sampleBatch = TestLogFixtures.encodeMessageBatch(baseOffset = 0L, records = listOf(null to "event-payload"))
+
+        val validReq = TestLogFixtures.buildProduceV11Payload(
+            correlationId = 650,
+            topics = listOf("valid-topic" to listOf(2 to sampleBatch)),
+        )
+        assertSinglePartitionProduceResponse(
+            framedResponse = router.route(validReq),
+            expectedCorrelationId = 650,
+            expectedTopicName = "valid-topic",
+            expectedPartitionIndex = 2,
+            expectedErrorCode = ErrorCode.NONE,
+            expectedBaseOffset = 0L,
+            expectedLogAppendTimeMs = -1L,
+            expectedLogStartOffset = 0L,
+        )
+
+        // Partition 1 does not exist in valid-topic (only 0 and 2 exist) -> must still return UNKNOWN_TOPIC_OR_PARTITION (3)
+        val missingMiddlePartitionReq = TestLogFixtures.buildProduceV11Payload(
+            correlationId = 651,
+            topics = listOf("valid-topic" to listOf(1 to sampleBatch)),
+        )
+        assertSinglePartitionProduceResponse(
+            framedResponse = router.route(missingMiddlePartitionReq),
+            expectedCorrelationId = 651,
+            expectedTopicName = "valid-topic",
+            expectedPartitionIndex = 1,
+            expectedErrorCode = ErrorCode.UNKNOWN_TOPIC_OR_PARTITION,
+            expectedBaseOffset = -1L,
+            expectedLogAppendTimeMs = -1L,
+            expectedLogStartOffset = -1L,
         )
     }
 
@@ -489,14 +545,34 @@ class BrokerApisAndServerTest {
                 badSocket.getOutputStream().flush()
             }
 
-            // 2. Sequential Produce (v11) requests over TCP on the same connection
+            // 2. Sequential Produce (v11) requests over TCP on the same connection (valid + invalid)
             Socket("127.0.0.1", port).use { produceSocket ->
                 val out = produceSocket.getOutputStream()
                 val input = DataInputStream(produceSocket.getInputStream())
                 val batch = TestLogFixtures.encodeMessageBatch(0L, listOf(null to "payload"))
 
+                // Valid topic + valid partition 0
+                val validReq = TestLogFixtures.buildProduceV11Payload(
+                    correlationId = 700,
+                    topics = listOf("events" to listOf(0 to batch)),
+                )
+                out.write(TestLogFixtures.framePayload(validReq))
+                out.flush()
+                val validRespBytes = ByteArray(input.readInt()).also { input.readFully(it) }
+                assertSinglePartitionProduceResponse(
+                    framedResponse = TestLogFixtures.framePayload(validRespBytes),
+                    expectedCorrelationId = 700,
+                    expectedTopicName = "events",
+                    expectedPartitionIndex = 0,
+                    expectedErrorCode = ErrorCode.NONE,
+                    expectedBaseOffset = 0L,
+                    expectedLogAppendTimeMs = -1L,
+                    expectedLogStartOffset = 0L,
+                )
+
+                // Invalid partition & invalid topic on same socket
                 listOf("events" to 99, "unknown-topic" to 0).forEachIndexed { idx, (topic, part) ->
-                    val corrId = 700 + idx
+                    val corrId = 701 + idx
                     val req = TestLogFixtures.buildProduceV11Payload(
                         correlationId = corrId,
                         topics = listOf(topic to listOf(part to batch)),
@@ -507,11 +583,15 @@ class BrokerApisAndServerTest {
                     val respSize = input.readInt()
                     val respBytes = ByteArray(respSize)
                     input.readFully(respBytes)
-                    assertInvalidProduceResponse(
+                    assertSinglePartitionProduceResponse(
                         framedResponse = TestLogFixtures.framePayload(respBytes),
                         expectedCorrelationId = corrId,
                         expectedTopicName = topic,
                         expectedPartitionIndex = part,
+                        expectedErrorCode = ErrorCode.UNKNOWN_TOPIC_OR_PARTITION,
+                        expectedBaseOffset = -1L,
+                        expectedLogAppendTimeMs = -1L,
+                        expectedLogStartOffset = -1L,
                     )
                 }
             }
@@ -572,11 +652,15 @@ class BrokerApisAndServerTest {
         }
     }
 
-    private fun assertInvalidProduceResponse(
+    private fun assertSinglePartitionProduceResponse(
         framedResponse: ByteArray,
         expectedCorrelationId: Int,
         expectedTopicName: String,
         expectedPartitionIndex: Int,
+        expectedErrorCode: ErrorCode,
+        expectedBaseOffset: Long,
+        expectedLogAppendTimeMs: Long,
+        expectedLogStartOffset: Long,
     ) {
         val reader = assertFramedResponse(framedResponse)
         assertEquals(expectedCorrelationId, reader.readInt32())
@@ -600,10 +684,10 @@ class BrokerApisAndServerTest {
                 partReader.skipTagBuffer()
 
                 assertEquals(expectedPartitionIndex, index)
-                assertEquals(ErrorCode.UNKNOWN_TOPIC_OR_PARTITION.code, errorCode)
-                assertEquals(-1L, baseOffset)
-                assertEquals(-1L, logAppendTimeMs)
-                assertEquals(-1L, logStartOffset)
+                assertEquals(expectedErrorCode.code, errorCode)
+                assertEquals(expectedBaseOffset, baseOffset)
+                assertEquals(expectedLogAppendTimeMs, logAppendTimeMs)
+                assertEquals(expectedLogStartOffset, logStartOffset)
                 assertTrue(recordErrors.isEmpty())
                 assertNull(errorMessage)
                 index
