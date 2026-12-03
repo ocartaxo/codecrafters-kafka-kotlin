@@ -29,7 +29,7 @@ class BrokerApisAndServerTest {
         RequestRouter(ClusterMetadataRepository(logDir), PartitionLogStore(logDir))
 
     @Test
-    fun `ApiVersions v4 returns supported API keys and UNSUPPORTED_VERSION for invalid version`(@TempDir tempDir: Path) {
+    fun `Task 4 - ApiVersions v4 advertises Produce 0_11 alongside Fetch, ApiVersions, and DescribeTopicPartitions`(@TempDir tempDir: Path) {
         val router = newRouter(tempDir)
 
         val validReq = TestLogFixtures.buildRequestPayload(
@@ -55,9 +55,10 @@ class BrokerApisAndServerTest {
             Triple(key, min, max)
         }.associate { it.first to (it.second to it.third) }
 
+        assertEquals(0.toShort() to 11.toShort(), apis[0.toShort()]) // Produce (API key 0)
+        assertEquals(0.toShort() to 16.toShort(), apis[ApiKey.FETCH.code])
         assertEquals(0.toShort() to 4.toShort(), apis[ApiKey.API_VERSIONS.code])
         assertEquals(0.toShort() to 0.toShort(), apis[ApiKey.DESCRIBE_TOPIC_PARTITIONS.code])
-        assertEquals(0.toShort() to 16.toShort(), apis[ApiKey.FETCH.code])
         assertEquals(0, reader.readInt32()) // throttle_time_ms
         reader.skipTagBuffer()
         assertEquals(0, reader.remaining)

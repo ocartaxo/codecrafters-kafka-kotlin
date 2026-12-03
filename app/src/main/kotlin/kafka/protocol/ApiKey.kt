@@ -5,6 +5,7 @@ enum class ApiKey(
     val minVersion: Short,
     val maxVersion: Short,
 ) {
+    PRODUCE(code = 0, minVersion = 0, maxVersion = 11),
     FETCH(code = 1, minVersion = 0, maxVersion = 16),
     API_VERSIONS(code = 18, minVersion = 0, maxVersion = 4),
     DESCRIBE_TOPIC_PARTITIONS(code = 75, minVersion = 0, maxVersion = 0),

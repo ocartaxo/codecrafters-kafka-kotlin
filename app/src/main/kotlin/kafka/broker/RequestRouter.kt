@@ -23,7 +23,7 @@ class RequestRouter(
                 DescribeTopicPartitionsApi.handle(header, reader, metadataRepository.load())
             ApiKey.FETCH ->
                 FetchApi.handle(header, reader, metadataRepository.load(), partitionLogStore)
-            null -> ApiVersionsApi.handle(header)
+            ApiKey.PRODUCE, null -> ApiVersionsApi.handle(header)
         }
     }
 }
