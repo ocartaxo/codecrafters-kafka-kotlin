@@ -56,6 +56,27 @@ object TestLogFixtures {
         return logFile
     }
 
+    fun writeSingleMessageTopicLog(
+        logDir: Path,
+        topicName: String,
+        partitionIndex: Int = 0,
+        messageValue: String = "Hello World!",
+        key: String? = null,
+    ): ByteArray {
+        val partitionDir = logDir.resolve("$topicName-$partitionIndex")
+        Files.createDirectories(partitionDir)
+        val logFile = partitionDir.resolve("00000000000000000000.log")
+
+        val recordBytes = encodeRecord(
+            offsetDelta = 0,
+            key = key?.toByteArray(Charsets.UTF_8),
+            value = messageValue.toByteArray(Charsets.UTF_8),
+        )
+        val recordBatchBytes = encodeRecordBatch(baseOffset = 0L, records = listOf(recordBytes))
+        Files.write(logFile, recordBatchBytes)
+        return recordBatchBytes
+    }
+
     fun encodeRecordBatch(baseOffset: Long, records: List<ByteArray>): ByteArray {
         val recordsBytes = KafkaWriter().apply {
             records.forEach { writeRawBytes(it) }

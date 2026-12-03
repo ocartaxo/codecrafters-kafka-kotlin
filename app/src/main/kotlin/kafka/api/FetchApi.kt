@@ -7,6 +7,7 @@ import kafka.protocol.KafkaReader
 import kafka.protocol.KafkaWriter
 import kafka.protocol.RequestHeader
 import kafka.protocol.writeResponseHeaderV1
+import kafka.storage.PartitionLogStore
 import java.util.UUID
 
 data class FetchPartitionRequest(
@@ -56,8 +57,6 @@ private class FetchTopicResponse(
 )
 
 object FetchApi {
-    private val EMPTY_RECORDS = ByteArray(0)
-
     fun parseRequest(reader: KafkaReader): FetchRequest {
         val maxWaitMs = reader.readInt32()
         val minBytes = reader.readInt32()
@@ -117,6 +116,7 @@ object FetchApi {
         header: RequestHeader,
         reader: KafkaReader,
         metadata: ClusterMetadata,
+        partitionLogStore: PartitionLogStore,
     ): ByteArray {
         if (!ApiKey.FETCH.isVersionSupported(header.apiVersion)) {
             return writeFetchResponse(
@@ -128,7 +128,7 @@ object FetchApi {
 
         val request = parseRequest(reader)
         val topicResponses = request.topics.map { topicRequest ->
-            buildTopicResponse(topicRequest, metadata)
+            buildTopicResponse(topicRequest, metadata, partitionLogStore)
         }
 
         return writeFetchResponse(
@@ -141,6 +141,7 @@ object FetchApi {
     private fun buildTopicResponse(
         topicRequest: FetchTopicRequest,
         metadata: ClusterMetadata,
+        partitionLogStore: PartitionLogStore,
     ): FetchTopicResponse {
         val topicMetadata = metadata.findById(topicRequest.topicId)
         val requestedPartitions = topicRequest.partitions.ifEmpty {
@@ -170,6 +171,10 @@ object FetchApi {
             }
         } else {
             requestedPartitions.map { reqPartition ->
+                val batchBytes = partitionLogStore.readSingleBatchBytes(
+                    topicName = topicMetadata.name,
+                    partitionIndex = reqPartition.partitionIndex,
+                )
                 FetchPartitionResponse(
                     partitionIndex = reqPartition.partitionIndex,
                     errorCode = ErrorCode.NONE,
@@ -177,7 +182,7 @@ object FetchApi {
                     lastStableOffset = 0L,
                     logStartOffset = 0L,
                     preferredReadReplica = -1,
-                    recordsBytes = EMPTY_RECORDS,
+                    recordsBytes = batchBytes,
                 )
             }
         }
